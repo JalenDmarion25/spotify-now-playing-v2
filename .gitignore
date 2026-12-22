@@ -25,7 +25,7 @@ src-tauri/Cargo.lock
 # Environment variables (never commit!)
 *.env
 .env.*
-!env.example   # keep a template if needed
+!.env.example
 
 # Editor directories and files
 .vscode/*
@@ -41,3 +41,7 @@ src-tauri/Cargo.lock
 *.env
 *.spotify_token_cache.json
 *.TAG
+# Spotify OAuth credentials (never commit)
+.spotify_token_cache.json
+spotify/token.json
+spotify/token.json.tmp

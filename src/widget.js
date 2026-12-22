@@ -13,7 +13,7 @@ const THEME_KEYS = { bg: "theme:bg", title: "theme:title", meta: "theme:meta" };
 const SOURCE_KEY = "source:mode";
 const GSMTC_APP_KEY = "gsmtc:app"; // "spotify" | "apple" | "ytm"
 let gsmtcAppFilter = localStorage.getItem(GSMTC_APP_KEY) || "spotify";
-let sourceMode = "spotify"; // default
+let sourceMode = localStorage.getItem(SOURCE_KEY) === "gsmtc" ? "gsmtc" : "spotify";
 let gsmPollId = null;
 
 function setSourceMode(next) {
@@ -40,7 +40,7 @@ function startGSMTCPoll() {
         console.log("[GSMTC] source_app_id:", d.source_app_id);
       }
 
-      renderGSMTC(d);
+      if (sourceMode === "gsmtc") renderGSMTC(d);
     } catch (e) {
       console.warn(e);
     }
@@ -55,7 +55,7 @@ async function startSpotifyListener() {
   spotifyUnsub = await window.__TAURI__.event.listen(
     "now_playing_update",
     (evt) => {
-      render(evt.payload);
+      if (sourceMode === "spotify") render(evt.payload);
     }
   );
 }
@@ -383,19 +383,13 @@ window.addEventListener("DOMContentLoaded", async () => {
       setSourceMode(localStorage.getItem(SOURCE_KEY) || "spotify");
   }, 500);
 
-  // Seed a first frame for whichever source we end up on
-  // We don’t know the mode yet, but we can attempt both safely:
-  try {
-    // Spotify seed (may fail if not connected)
-    const d = await core.invoke("get_current_playing");
-    if (d?.track_name || d?.is_playing) render(d);
-  } catch {}
-
-  try {
-    // GSMTC seed (cheap, doesn’t interfere)
-    const g = await core.invoke("get_current_playing_gsmtc");
-    renderGSMTC(g);
-  } catch {}
+  // Seed only the active source, so a GSMTC result cannot replace Spotify.
+  if (sourceMode === "spotify") {
+    try {
+      const d = await core.invoke("get_current_playing");
+      if (sourceMode === "spotify") render(d);
+    } catch {}
+  }
 
   // Start the strategy (it will be replaced once source_mode_update arrives)
   restartStrategy();

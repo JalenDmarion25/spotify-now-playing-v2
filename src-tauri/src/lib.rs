@@ -1,3 +1,6 @@
+mod spotify_session;
+use spotify_session::{SpotifyError, SpotifySession};
+
 use lofty::picture::{Picture, PictureType};
 use lofty::prelude::{Accessor, TaggedFileExt};
 use lofty::probe::Probe;
@@ -33,7 +36,8 @@ struct AppSettings {
 #[derive(Default)]
 struct SpotifyStore {
     // Use Arc so we can clone a handle and drop the lock before we await (fixes the Send error)
-    client: Option<Arc<AuthCodePkceSpotify>>,
+    client: Option<Arc<SpotifySession>>,
+    auth_lock: Arc<tokio::sync::Mutex<()>>,
     watch_started: bool,
     cancel: Option<CancellationToken>,
 
@@ -426,91 +430,104 @@ fn load_local_art_dir_from_handle(app: &tauri::AppHandle) -> Option<PathBuf> {
     v.get("local_art_dir")?.as_str().map(PathBuf::from)
 }
 
-fn start_watcher_if_needed(app: &tauri::AppHandle, state: &SharedStore) {
-    // Take the client and mark watcher started without holding the lock across await.
-    let (client, should_start) = {
-        let mut guard = state.lock();
-        let c = guard.client.clone();
-        let should = c.is_some() && !guard.watch_started;
-        if should {
-            guard.watch_started = true;
-        }
-        (c, should)
-    };
+fn empty_now_playing() -> NowPlaying {
+    NowPlaying {
+        is_playing: false,
+        track_name: None,
+        artists: vec![],
+        album: None,
+        artwork_url: None,
+        artwork_path: None,
+    }
+}
 
-    if !should_start {
+fn is_current_session(state: &SpotifyStore, client: &Arc<SpotifySession>) -> bool {
+    state.client.as_ref().map_or(false, |current| Arc::ptr_eq(current, client))
+}
+
+// Only a confirmed terminal authorization error should disconnect the account.
+fn handle_spotify_error(
+    app: &tauri::AppHandle,
+    state: &SharedStore,
+    client: &Arc<SpotifySession>,
+    error: &SpotifyError,
+) {
+    let mut guard = state.lock();
+    if !is_current_session(&guard, client) {
         return;
     }
+    if matches!(error, SpotifyError::Reauthorize(_)) {
+        guard.client = None;
+        guard.watch_started = false;
+        if let Some(cancel) = guard.cancel.take() {
+            cancel.cancel();
+        }
+        let _ = app.emit("auth_lost", error.message());
+        let _ = app.emit("now_playing_update", &empty_now_playing());
+    } else {
+        let _ = app.emit("spotify_retrying", error.message());
+    }
+}
+
+fn start_watcher_if_needed(app: &tauri::AppHandle, state: &SharedStore) {
+    // Install the cancellation token and mark the watcher started atomically.
+    let (client, cancel) = {
+        let mut guard = state.lock();
+        if guard.watch_started {
+            return;
+        }
+        let Some(client) = guard.client.clone() else { return };
+        let cancel = CancellationToken::new();
+        guard.watch_started = true;
+        guard.cancel = Some(cancel.clone());
+        (client, cancel)
+    };
 
     let app = app.clone();
-    let client = client.unwrap(); // safe because should_start implies Some
-
-    let token = CancellationToken::new();
-    {
-        let mut g = state.lock();
-        g.cancel = Some(token.clone());
-    }
-
     tauri::async_runtime::spawn(async move {
         use tokio::time::{sleep, Duration};
         let state_handle = app.state::<SharedStore>();
-
         loop {
-            tokio::select! {
-              _ = token.cancelled() => break,
-
-              _ = async {
-                // if refresh fails -> auth is gone: clear everything and stop
-                if client.auto_reauth().await.is_err() {
-                  let _ = app.emit("auth_lost", &());
-                  let mut s = state_handle.lock();
-                  s.client = None;
-                  s.watch_started = false;
-                  s.cancel = None;
-                  return;
-                }
-                let app_handle = app.clone();
-
-
-                match client.current_user_playing_item().await {
-                  Ok(Some(ctx)) => {
-                    let mut np = build_now_playing_from_ctx(&ctx);
-                    maybe_set_local_artwork(&app_handle, &state_handle, &mut np, &ctx);
+            let result = tokio::select! {
+                _ = cancel.cancelled() => break,
+                result = client.current_playing() => result,
+            };
+            let delay = match result {
+                Ok(context) => {
+                    let np = match context {
+                        Some(ctx) => {
+                            let mut np = build_now_playing_from_ctx(&ctx);
+                            maybe_set_local_artwork(&app, &state_handle, &mut np, &ctx);
+                            np
+                        }
+                        None => empty_now_playing(),
+                    };
+                    // Ignore a late result from a replaced session.
+                    let guard = state_handle.lock();
+                    if !is_current_session(&guard, &client) { break; }
+                    let _ = app.emit("spotify_connected", ());
                     let _ = app.emit("now_playing_update", &np);
-                  }
-                  Ok(None) => {
-                    let _ = app.emit("now_playing_update", &NowPlaying {
-                      is_playing: false,
-                      track_name: None,
-                      artists: vec![],
-                      album: None,
-                      artwork_url: None,
-                      artwork_path: None,
-
-                    });
-                  }
-                    Err(e) => {
-                        // Transient API error (rate limit, network, 5xx, device issues, etc.)
-                        // Don't mark auth lost; just keep polling.
-                        // Optionally: if you can inspect the HTTP status and it's a hard 401 and reauth fails,
-                        // then treat as fatal.
-                        eprintln!("[poll] now_playing error: {e}");
-                        // Emit a benign "nothing playing" or skip emitting anything:
-                        let _ = app.emit("now_playing_update", &NowPlaying {
-                            is_playing: false,
-                            track_name: None,
-                            artists: vec![],
-                            album: None,
-                            artwork_url: None,
-                            artwork_path: None,
-                        });
-                        // then fall through to the sleep and next loop iteration
-                    }
+                    Duration::from_secs(2)
                 }
-
-                sleep(Duration::from_secs(2)).await;
-              } => {}
+                Err(error) => {
+                    eprintln!("[spotify] {}", error.message());
+                    handle_spotify_error(&app, &state_handle, &client, &error);
+                    if matches!(&error, SpotifyError::Reauthorize(_)) {
+                        break;
+                    }
+                    // Preserve the last valid track during transient failures.
+                    error.delay()
+                }
+            };
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = sleep(delay) => {},
             }
+        }
+        let mut guard = state_handle.lock();
+        if is_current_session(&guard, &client) {
+            guard.watch_started = false;
+            guard.cancel = None;
         }
     });
 }
@@ -546,15 +563,14 @@ fn read_token_from_disk(window: &tauri::Window) -> Result<Option<Token>, String>
         return Ok(None);
     }
     let data = fs::read(&path).map_err(|e| format!("read token file: {e}"))?;
-    let token: Token =
-        serde_json::from_slice(&data).map_err(|e| format!("parse token json: {e}"))?;
-    Ok(Some(token))
-}
-
-fn write_token_to_disk(window: &tauri::Window, token: &Token) -> Result<(), String> {
-    let path = token_cache_path(window)?;
-    let data = serde_json::to_vec(token).map_err(|e| format!("serialize token: {e}"))?;
-    fs::write(&path, data).map_err(|e| format!("write token file: {e}"))
+    match serde_json::from_slice(&data) {
+        Ok(token) => Ok(Some(token)),
+        Err(_) => {
+            eprintln!("[spotify] Invalid token cache; a new login is required");
+            spotify_session::clear_cache(&path)?;
+            Ok(None)
+        }
+    }
 }
 
 // pick a stable cache file; make sure the folder exists
@@ -583,8 +599,8 @@ fn build_spotify(window: &tauri::Window) -> Result<AuthCodePkceSpotify, String> 
         ..Default::default()
     };
     let config = Config {
-        token_cached: true,
-        token_refreshing: true,
+        token_cached: false,
+        token_refreshing: false,
         cache_path: token_cache_path(window)?,
         ..Default::default()
     };
@@ -592,11 +608,23 @@ fn build_spotify(window: &tauri::Window) -> Result<AuthCodePkceSpotify, String> 
     Ok(AuthCodePkceSpotify::with_config(creds, oauth, config))
 }
 
-fn clear_token_cache(window: &tauri::Window) -> Result<(), String> {
-    let path = token_cache_path(window)?;
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("remove token file: {e}"))?;
+fn install_spotify_session(
+    state: &SharedStore,
+    window: &tauri::Window,
+    token: Token,
+) -> Result<(), String> {
+    let client_id = std::env::var("SPOTIFY_CLIENT_ID")
+        .map_err(|_| "Missing SPOTIFY_CLIENT_ID".to_string())?;
+    let session = Arc::new(SpotifySession::new(client_id, token_cache_path(window)?, token));
+    {
+        let mut guard = state.lock();
+        if let Some(cancel) = guard.cancel.take() {
+            cancel.cancel();
+        }
+        guard.watch_started = false;
+        guard.client = Some(session);
     }
+    start_watcher_if_needed(window.app_handle(), state);
     Ok(())
 }
 
@@ -746,45 +774,21 @@ async fn restore_spotify(
     state: State<'_, SharedStore>,
     window: tauri::Window,
 ) -> Result<bool, String> {
-    let spotify = build_spotify(&window)?;
-    if let Some(token) = read_token_from_disk(&window)? {
-        {
-            let token_mutex = spotify.get_token();
-            let mut guard = token_mutex
-                .lock()
-                .await
-                .map_err(|_| "Token lock failed".to_string())?;
-            *guard = Some(token);
-        }
-
-        // ⬇️ check the result; if it fails, clear cache and report false
-        if let Err(_) = spotify.auto_reauth().await {
-            let _ = clear_token_cache(&window);
-            let mut s = state.lock();
-            if let Some(t) = s.cancel.take() {
-                t.cancel();
-            }
-            s.client = None;
-            s.watch_started = false;
-            return Ok(false);
-        }
-
-        if let Some(tok) = spotify
-            .get_token()
-            .lock()
-            .await
-            .map_err(|_| "Token lock failed".to_string())?
-            .clone()
-        {
-            let _ = write_token_to_disk(&window, &tok);
-        }
-        state.lock().client = Some(Arc::new(spotify));
-
-        let app = window.app_handle();
-        start_watcher_if_needed(&app, &state);
+    let auth_lock = state.lock().auth_lock.clone();
+    let _auth_guard = auth_lock.lock().await;
+    if state.lock().client.is_some() {
+        start_watcher_if_needed(window.app_handle(), &state);
         return Ok(true);
     }
-    Ok(false)
+    match read_token_from_disk(&window)? {
+        Some(token) => {
+            // The watcher validates/refreshes the token and retries temporary
+            // failures automatically. Restoring does not delete valid credentials.
+            install_spotify_session(&state, &window, token)?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 #[tauri::command]
@@ -1030,89 +1034,37 @@ async fn connect_spotify(
     state: State<'_, SharedStore>,
     window: tauri::Window,
 ) -> Result<(), String> {
-    // 0) If we already have a client, just refresh and return (no browser)
-    let existing = {
-        let guard = state.lock(); // guard lives only inside this block
-        guard.client.clone()
-    }; // guard dropped here BEFORE the await below
-
-    if let Some(existing) = existing {
-        let _ = existing.auto_reauth().await; // now this future is Send
+    let auth_lock = state.lock().auth_lock.clone();
+    let _auth_guard = auth_lock.lock().await;
+    if state.lock().client.is_some() {
+        start_watcher_if_needed(window.app_handle(), &state);
+        return Ok(());
+    }
+    if let Some(token) = read_token_from_disk(&window)? {
+        install_spotify_session(&state, &window, token)?;
         return Ok(());
     }
 
-    // 1) Build client + stable cache path
-    let client_id =
-        std::env::var("SPOTIFY_CLIENT_ID").map_err(|_| "Missing SPOTIFY_CLIENT_ID".to_string())?;
-    let redirect_uri = "http://127.0.0.1:5173/callback".to_string();
-
-    let cache_path = token_cache_path(&window)?;
-    let creds = Credentials::new(&client_id, "");
-    let oauth = OAuth {
-        redirect_uri: redirect_uri.clone(),
-        scopes: scopes!("user-read-currently-playing", "user-read-playback-state"),
-        ..Default::default()
-    };
-    let config = Config {
-        token_cached: true,
-        token_refreshing: true,
-        cache_path,
-        ..Default::default()
-    };
-    let mut spotify = AuthCodePkceSpotify::with_config(creds, oauth, config);
-
-    // 2) Try to reuse a cached token (no browser)
-    let _ = spotify.read_token_cache(true).await; // load even if expired; we'll refresh
-
-    let token_mutex = spotify.get_token();
-    let has_cached = {
-        let guard = token_mutex
-            .lock()
-            .await
-            .map_err(|_| "Token lock failed".to_string())?;
-        guard.is_some()
-    };
-
-    if has_cached {
-        let _ = spotify.auto_reauth().await; // refresh if needed
-        let _ = spotify.write_token_cache().await; // persist any new token
-        state.lock().client = Some(Arc::new(spotify));
-        return Ok(());
-    }
-
-    // 3) First-time auth: open browser, wait for code, exchange, cache, store
-    let auth_url = spotify.get_authorize_url(None).map_err(|e| e.to_string())?;
+    // First-time OAuth: retain the original Authorization Code with PKCE flow.
+    let mut spotify = build_spotify(&window)?;
+    let auth_url = spotify.get_authorize_url(None).map_err(|_| "Could not create Spotify authorization URL".to_string())?;
     tauri_plugin_opener::open_url(auth_url.as_str(), None::<&str>).map_err(|e| e.to_string())?;
 
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     let addr = "127.0.0.1:5173".to_string();
     tauri::async_runtime::spawn_blocking(move || {
-        let _ = run_callback_server_blocking(&addr, tx);
+        if let Err(error) = run_callback_server_blocking(&addr, tx) {
+            eprintln!("[spotify] Callback server: {error}");
+        }
     });
 
-    let code = rx.await.map_err(|e| format!("Callback wait error: {e}"))?;
-    spotify
-        .request_token(&code)
-        .await
-        .map_err(|e| format!("Token exchange failed: {e}"))?;
-
-    // Persist the token we just received
-    if let Some(tok) = spotify
-        .get_token()
-        .lock()
-        .await
+    let code = rx.await.map_err(|_| "Spotify callback failed".to_string())?;
+    spotify.request_token(&code).await
+        .map_err(|_| "Spotify token exchange failed".to_string())?;
+    let token = spotify.get_token().lock().await
         .map_err(|_| "Token lock failed".to_string())?
-        .clone()
-    {
-        let _ = write_token_to_disk(&window, &tok);
-    }
-
-    state.lock().client = Some(Arc::new(spotify));
-
-    let app = window.app_handle();
-    start_watcher_if_needed(&app, &state);
-
-    Ok(())
+        .clone().ok_or_else(|| "Spotify did not return a token".to_string())?;
+    install_spotify_session(&state, &window, token)
 }
 
 // Minimal HTTP server just for the OAuth redirect
@@ -1433,25 +1385,18 @@ async fn get_current_playing(
             .ok_or_else(|| "Not connected to Spotify".to_string())?
     };
 
-    match client
-        .current_user_playing_item()
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        Some(ctx) => {
+    match client.current_playing().await {
+        Ok(Some(ctx)) => {
             let mut np = build_now_playing_from_ctx(&ctx);
             let app = window.app_handle();
-            maybe_set_local_artwork(&app, &state, &mut np, &ctx);
+            maybe_set_local_artwork(app, &state, &mut np, &ctx);
             Ok(np)
         }
-        None => Ok(NowPlaying {
-            is_playing: false,
-            track_name: None,
-            artists: vec![],
-            album: None,
-            artwork_url: None,
-            artwork_path: None,
-        }),
+        Ok(None) => Ok(empty_now_playing()),
+        Err(error) => {
+            handle_spotify_error(window.app_handle(), &state, &client, &error);
+            Err(error.message().to_string())
+        }
     }
 }
 
@@ -1469,6 +1414,10 @@ pub fn run() {
                 .resolve(".env", tauri::path::BaseDirectory::Resource)
             {
                 let _ = dotenvy::from_path(env_path);
+            }
+            #[cfg(debug_assertions)]
+            {
+                let _ = dotenvy::from_path(Path::new(env!("CARGO_MANIFEST_DIR")).join(".env"));
             }
 
             let store = app.state::<SharedStore>();
@@ -1529,7 +1478,6 @@ pub fn run() {
                         }
                         s.client = None;
                         s.watch_started = false;
-                        // let _ = clear_token_cache(&window);
 
                         // Be absolutely sure the process exits (dev on Windows can be sticky)
                         #[cfg(windows)]
@@ -1553,7 +1501,6 @@ pub fn run() {
                     }
                     s.client = None;
                     s.watch_started = false;
-                    // let _ = clear_token_cache(&window);
 
                     #[cfg(windows)]
                     {

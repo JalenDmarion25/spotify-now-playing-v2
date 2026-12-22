@@ -9,7 +9,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   const nowPlayingEl = document.getElementById("now-playing");
   const artworkEl = document.getElementById("artwork");
   const exportToggle = document.getElementById("export-toggle");
-  const out = await window.__TAURI__.core.invoke("get_current_playing_gsmtc");
   const connectForm = document.getElementById("connect-form");
   const chooseBtn = document.getElementById("choose-folder");
   const gsmtcFilterRow = document.getElementById("gsmtc-filter-row");
@@ -192,7 +191,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   const sourceDdEl = document.getElementById("source-dd");
 
   // Pull persisted values from Rust settings.json and seed localStorage/UI once.
-  (async function hydrateFromSettings() {
+  await (async function hydrateFromSettings() {
     try {
       const persistedMode = await invoke("get_source_mode");
       if (persistedMode === "gsmtc" || persistedMode === "spotify") {
@@ -302,8 +301,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   async function pollGSMTC() {
+    if (getSourceMode() !== "gsmtc") return;
     try {
       const d = await window.__TAURI__.core.invoke("get_current_playing_gsmtc");
+      if (getSourceMode() !== "gsmtc") return;
       const key = gsmKey(d);
 
       const np = normalizeGsmtcToNowPlaying(d);
@@ -493,26 +494,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (exportEnabled) {
         lastExportKey = "";
         try {
-          const d = await invoke("get_current_playing");
-          await maybeExport(d);
+          if (getSourceMode() === "spotify") {
+            const d = await invoke("get_current_playing");
+            if (getSourceMode() === "spotify") await maybeExport(d);
+          }
         } catch {}
       }
     });
-  }
-
-  // restore session
-  try {
-    const restored = await invoke("restore_spotify");
-    if (restored) {
-      setStatus("Connected!!!", "connected");
-      console.log("Restore: ", restored);
-    } else {
-      setStatus("Not connected", "not-connected");
-      console.log("Restore: ", restored);
-    }
-  } catch (e) {
-    setStatus("Not connected", "not-connected");
-    console.log("Restore Catch:", e);
   }
 
   // load and display the saved folder on startup
@@ -599,26 +587,40 @@ document.addEventListener("DOMContentLoaded", async () => {
     maybeExport(d);
   }
 
-  // events
+  // Spotify connection events. The backend retries temporary errors and only
+  // emits auth_lost after a confirmed terminal authorization failure.
+  let spotifyStatusPending = true;
+  await listen("spotify_connected", () => {
+    if (spotifyStatusPending) {
+      setStatus("Connected!!!", "connected");
+      spotifyStatusPending = false;
+    }
+  });
+  await listen("spotify_retrying", (evt) => {
+    spotifyStatusPending = true;
+    setStatus("Retrying Spotify: " + evt.payload, "not-connected");
+  });
   await listen("now_playing_update", async (evt) => {
+    if (getSourceMode() !== "spotify") return;
     const d = evt.payload;
     renderNowPlaying(d);
     await maybeExport(d);
   });
-
-  await listen("auth_lost", async () => {
-    try {
-      const ok = await invoke("restore_spotify");
-      if (ok) {
-        setStatus("Connected!!!", "connected");
-        return;
-      }
-    } catch {}
-    setStatus("Not connected", "not-connected");
-    if (nowPlayingEl)
-      nowPlayingEl.textContent = "Nothing is currently playing.";
-    if (artworkEl) artworkEl.style.display = "none";
+  await listen("auth_lost", () => {
+    spotifyStatusPending = true;
+    setStatus("Spotify authorization expired. Connect again.", "not-connected");
+    if (getSourceMode() === "spotify") renderNowPlaying(null);
   });
+
+  // Register listeners before starting the watcher. A saved session may be
+  // waiting for network recovery; do not claim it is connected prematurely.
+  setStatus("Checking Spotify connection...", "not-connected");
+  try {
+    const restored = await invoke("restore_spotify");
+    if (!restored) setStatus("Not connected", "not-connected");
+  } catch (e) {
+    setStatus("Spotify restore failed: " + e, "error");
+  }
 
   // choose local folder (requires tauri-plugin-dialog on the Rust side)
   if (chooseBtn) {
@@ -629,7 +631,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         showLocalDir(dir);
         try {
           const d = await invoke("get_current_playing");
-          renderNowPlaying?.(d);
+          if (getSourceMode() === "spotify") renderNowPlaying?.(d);
         } catch {}
       }
     });
@@ -640,10 +642,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (form) {
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      setStatus("Opening Spotify login...", "not-connected");
+      spotifyStatusPending = true;
+      setStatus("Connecting to Spotify...", "not-connected");
       try {
         await invoke("connect_spotify");
-        setStatus("Connected!!!", "connected");
+        // A successful playback request confirms the connection via the event.
       } catch (err) {
         setStatus("Connect failed: " + err, "error");
       }
@@ -656,10 +659,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     refresh.addEventListener("click", async () => {
       try {
         const d = await invoke("get_current_playing");
-        renderNowPlaying(d);
+        if (getSourceMode() === "spotify") renderNowPlaying(d);
       } catch (err) {
-        if (nowPlayingEl)
-          nowPlayingEl.textContent = "Unable to fetch now playing: " + err;
+        // Keep the last valid track during a temporary failure.
+        console.warn("[spotify] Refresh failed:", err);
       }
     });
   }
